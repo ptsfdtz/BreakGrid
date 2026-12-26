@@ -1,4 +1,4 @@
-import { CELL, COLS, GRID_X, GRID_Y, HEIGHT, makeLevel, WIDTH, type Brick } from './levels';
+import { CELL, COLS, GRID_X, GRID_Y, HEIGHT, LEVELS, makeLevel, ROWS, WIDTH, type Brick } from './levels';
 
 export type Status = 'ready' | 'playing' | 'paused' | 'won' | 'lost';
 export type Skill = 'split' | 'volley';
@@ -41,6 +41,73 @@ export class Engine {
     this.greenTotal = [...this.bricks.values()].filter(b => b.maxHp === 1).length;
     this.greenRemaining = this.greenTotal;
   }
+  // Store only gameplay state. Particle effects and ball trails start fresh on resume.
+  checkpoint() {
+    if (this.status === 'won' || this.status === 'lost' || (this.status === 'ready' && this.lives === 3)) return null;
+    const hp = Array<number>(COLS * ROWS).fill(0);
+    for (const brick of this.bricks.values()) hp[brick.id] = brick.hp;
+    return {
+      map: JSON.stringify(LEVELS[this.level]),
+      hp, lives: this.lives, score: this.score, elapsed: this.elapsed,
+      paddle: this.paddle, target: this.target, split: this.split, volley: this.volley,
+      combo: this.combo, comboTimer: Math.max(0, this.comboTimer),
+      skillReadyAt: { ...this.skillReadyAt },
+      balls: this.balls.map(({ x, y, vx, vy }) => ({ x, y, vx, vy })),
+      drops: this.drops.map(drop => ({ ...drop })),
+    };
+  }
+
+  static restore(level: number, data: unknown): Engine | null {
+    const state = data as ReturnType<Engine['checkpoint']>;
+    if (!Number.isInteger(level) || !LEVELS[level] || !state || state.map !== JSON.stringify(LEVELS[level])) return null;
+    const valid = (n: number, min: number, max: number) => Number.isFinite(n) && n >= min && n <= max;
+    const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+    const validPaddle = (x: number) => valid(x, 12 + PADDLE_WIDTH / 2, WIDTH - 12 - PADDLE_WIDTH / 2);
+    if (!count(state.lives) || !valid(state.lives, 1, 3) || !count(state.score) ||
+        !count(state.split) || !count(state.volley) || !count(state.combo) ||
+        !valid(state.comboTimer, 0, 1.8) || !valid(state.elapsed, 0, Number.MAX_SAFE_INTEGER) ||
+        !validPaddle(state.paddle) || !validPaddle(state.target) ||
+        !state.skillReadyAt || !valid(state.skillReadyAt.split, 0, state.elapsed + SKILL_COOLDOWN) ||
+        !valid(state.skillReadyAt.volley, 0, state.elapsed + SKILL_COOLDOWN)) return null;
+    if (!Array.isArray(state.balls) || !Array.isArray(state.drops) ||
+        (!state.balls.length && (state.lives === 3 || state.drops.length)) ||
+        !state.balls.every(b => b && valid(b.x, 0, WIDTH) && valid(b.y, 0, HEIGHT + 12)
+          && Number.isFinite(b.vx) && Number.isFinite(b.vy)
+          && valid(Math.hypot(b.vx, b.vy), SPEED - 0.01, SPEED + 0.01)) ||
+        !state.drops.every(d => d && valid(d.x, 0, WIDTH) && valid(d.y, 0, HEIGHT + 20)
+          && (d.kind === 'split' || d.kind === 'volley'))) return null;
+
+    if (!Array.isArray(state.hp) || state.hp.length !== COLS * ROWS) return null;
+    const game = new Engine(level);
+    if (state.score > game.total * 100 || state.combo > game.total) return null;
+    for (let id = 0; id < state.hp.length; id++) {
+      const hp = state.hp[id];
+      const brick = game.bricks.get(id);
+      if (!count(hp) || hp > (brick?.maxHp ?? 0)) return null;
+      if (!brick) continue;
+      if (hp === 0) {
+        game.bricks.delete(id);
+        if (brick.maxHp === 1) game.greenRemaining--;
+      } else brick.hp = hp;
+    }
+    if (!game.greenRemaining) return null;
+
+    game.lives = state.lives;
+    game.score = state.score;
+    game.elapsed = state.elapsed;
+    game.paddle = state.paddle;
+    game.target = state.target;
+    game.split = state.split;
+    game.volley = state.volley;
+    game.combo = state.combo;
+    game.comboTimer = state.comboTimer;
+    game.skillReadyAt = { ...state.skillReadyAt };
+    game.balls = state.balls.map(({ x, y, vx, vy }) => ({ x, y, vx, vy, trail: [] }));
+    game.drops = state.drops.map(({ x, y, kind }) => ({ x, y, kind }));
+    game.status = game.balls.length ? 'paused' : 'ready';
+    return game;
+  }
+
   snapshot(): Snapshot {
     return { status: this.status, lives: this.lives, score: this.score, balls: this.balls.length, remaining: this.greenRemaining, total: this.greenTotal, split: this.split, volley: this.volley, combo: this.combo, progress: this.greenTotal ? 1 - this.greenRemaining / this.greenTotal : 0, wonTime: this.wonTime };
   }
